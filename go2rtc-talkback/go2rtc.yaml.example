@@ -1,0 +1,37 @@
+# /etc/go2rtc-talkback/go2rtc.yaml  (root:go2rtc, mode 640 - it contains HomeKit pairing keys)
+#
+# go2rtc-talkback is the ONLY HomeKit client of the G4: it pulls video+audio and,
+# while someone talks in the Home app, sends the talk audio back over the SAME
+# HomeKit session. Home Assistant's go2rtc reads the stream via RTSP.
+# Use credentials that differ from your Home Assistant go2rtc.
+
+api:
+  listen: ":11984"            # talk push + diagnostics; allow only the HA/Scrypted host
+  username: <TALKBACK_API_USER>
+  password: <TALKBACK_API_PASSWORD>
+
+rtsp:
+  listen: ":18554"            # for Home Assistant's go2rtc
+  username: <TALKBACK_RTSP_USER>
+  password: <TALKBACK_RTSP_PASSWORD>
+
+srtp:
+  listen: ":18443"            # the G4 sends SRTP here (udp) - allow <G4_IP> -> udp 18443
+
+webrtc:
+  listen: ""
+rtmp:
+  listen: ""
+
+log:
+  level: info
+
+streams:
+  # Full homekit:// URL that Home Assistant's go2rtc builds for the source
+  # "hass:<G4 config entry title>" (go2rtc web UI, or GET /api/streams -> producers[].url):
+  #   homekit://<G4_IP>:<HAP_PORT>?client_id=...&client_private=...&device_id=...&device_public=...
+  # It reuses Home Assistant's pairing. TREAT IT AS A SECRET.
+  #
+  # 640x360 (16:9) at ~500 kbit/s: stable on 2.4 GHz and matches what Apple Home
+  # asks for. Do NOT use 640x480 (4:3): Apple Home stretches it (squashed picture).
+  g4: "homekit://<G4_URL_FROM_HA_GO2RTC>#maxwidth=640#maxheight=360#bitrate=500K"

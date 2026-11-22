@@ -1,0 +1,853 @@
+diff --git a/cmd/wavpush/main.go b/cmd/wavpush/main.go
+new file mode 100644
+index 0000000..3b9772b
+--- /dev/null
++++ b/cmd/wavpush/main.go
+@@ -0,0 +1,103 @@
++// wavpush: test client for go2rtc-talkback. Streams a paced 16 kHz mono WAV tone
++// (or silence with -amp 0) to POST /api/stream?dst=<stream>&backchannel=1.
++package main
++
++import (
++	"bufio"
++	"encoding/binary"
++	"flag"
++	"fmt"
++	"io"
++	"math"
++	"net/http"
++	"os"
++	"strings"
++	"time"
++)
++
++func main() {
++	base := flag.String("url", "http://127.0.0.1:11984", "go2rtc api base")
++	dst := flag.String("dst", "g4", "stream")
++	dur := flag.Float64("dur", 1, "seconds (max 3)")
++	freq := flag.Float64("freq", 1000, "Hz")
++	amp := flag.Float64("amp", 0, "0..0.5 (0 = silence)")
++	cred := flag.String("cred-file", "", "file with api_username=/api_password= lines")
++	flag.Parse()
++	if *dur > 3 {
++		*dur = 3
++	}
++	if *amp > 0.5 {
++		*amp = 0.5
++	}
++	var user, pass string
++	if *cred != "" {
++		b, err := os.ReadFile(*cred)
++		if err != nil {
++			panic(err)
++		}
++		for _, l := range strings.Split(string(b), "\n") {
++			if v, ok := strings.CutPrefix(l, "api_username="); ok {
++				user = strings.TrimSpace(v)
++			}
++			if v, ok := strings.CutPrefix(l, "api_password="); ok {
++				pass = strings.TrimSpace(v)
++			}
++		}
++	}
++	pr, pw := io.Pipe()
++	go func() {
++		w := bufio.NewWriter(pw)
++		hdr := make([]byte, 44)
++		copy(hdr, "RIFF")
++		binary.LittleEndian.PutUint32(hdr[4:], 0xFFFFFFFF)
++		copy(hdr[8:], "WAVEfmt ")
++		binary.LittleEndian.PutUint32(hdr[16:], 16)
++		binary.LittleEndian.PutUint16(hdr[20:], 1)
++		binary.LittleEndian.PutUint16(hdr[22:], 1)
++		binary.LittleEndian.PutUint32(hdr[24:], 16000)
++		binary.LittleEndian.PutUint32(hdr[28:], 32000)
++		binary.LittleEndian.PutUint16(hdr[32:], 2)
++		binary.LittleEndian.PutUint16(hdr[34:], 16)
++		copy(hdr[36:], "data")
++		binary.LittleEndian.PutUint32(hdr[40:], 0xFFFFFFFF)
++		w.Write(hdr)
++		w.Flush()
++		total := int(*dur * 16000)
++		fade := 800
++		start := time.Now()
++		fmt.Println(time.Now().Format("15:04:05.000"), "PUSH START", *freq, "Hz", *dur, "s amp", *amp)
++		for i := 0; i < total+16000/2; i += 320 { // + 0.5 s silence tail
++			buf := make([]byte, 640)
++			for j := 0; j < 320; j++ {
++				n := i + j
++				v := 0.0
++				if n < total {
++					g := 1.0
++					if n < fade {
++						g = float64(n) / float64(fade)
++					} else if total-n < fade {
++						g = float64(total-n) / float64(fade)
++					}
++					v = *amp * g * math.Sin(2*math.Pi**freq*float64(n)/16000)
++				}
++				binary.LittleEndian.PutUint16(buf[j*2:], uint16(int16(v*32767)))
++			}
++			w.Write(buf)
++			w.Flush()
++			time.Sleep(time.Until(start.Add(time.Duration(i+320) * time.Second / 16000)))
++		}
++		fmt.Println(time.Now().Format("15:04:05.000"), "PUSH END")
++		pw.Close()
++	}()
++	req, _ := http.NewRequest("POST", *base+"/api/stream?dst="+*dst+"&backchannel=1", pr)
++	if user != "" {
++		req.SetBasicAuth(user, pass)
++	}
++	res, err := http.DefaultClient.Do(req)
++	if err != nil {
++		fmt.Println("ERROR", err)
++		os.Exit(1)
++	}
++	b, _ := io.ReadAll(res.Body)
++	fmt.Println("HTTP", res.Status, strings.TrimSpace(string(b)))
++}
+diff --git a/internal/homekit/homekit.go b/internal/homekit/homekit.go
+index 59b84b3..51ca47e 100644
+--- a/internal/homekit/homekit.go
++++ b/internal/homekit/homekit.go
+@@ -31,12 +31,14 @@ func Init() {
+ 	app.LoadConfig(&cfg)
+ 
+ 	log = app.GetLogger("homekit")
++	homekit.Log = log
+ 
+ 	streams.HandleFunc("homekit", streamHandler)
+ 
+ 	api.HandleFunc("api/homekit", apiHomekit)
+ 	api.HandleFunc("api/homekit/accessories", apiHomekitAccessories)
+ 	api.HandleFunc("api/discovery/homekit", apiDiscovery)
++	api.HandleFunc("api/talkback/log", apiTalkbackLog) // talkback patch: client-side diagnostics
+ 
+ 	if cfg.Mod == nil {
+ 		return
+@@ -209,3 +211,20 @@ func parseBitrate(s string) int {
+ 
+ 	return k * core.Atoi(s)
+ }
++
++// apiTalkbackLog lets the talkback client (Scrypted script) write a diagnostic line into
++// the go2rtc log (talkback patch). Message is sanitized and truncated.
++func apiTalkbackLog(w http.ResponseWriter, r *http.Request) {
++	msg := r.URL.Query().Get("msg")
++	if len(msg) > 400 {
++		msg = msg[:400]
++	}
++	msg = strings.Map(func(c rune) rune {
++		if c < 32 || c == 127 {
++			return ' '
++		}
++		return c
++	}, msg)
++	log.Info().Msgf("[client] %s", msg)
++	w.WriteHeader(http.StatusNoContent)
++}
+diff --git a/internal/http/http.go b/internal/http/http.go
+index 4b0560c..9a912d5 100644
+--- a/internal/http/http.go
++++ b/internal/http/http.go
+@@ -6,8 +6,11 @@ import (
+ 	"net/http"
+ 	"net/url"
+ 	"strings"
++	"sync"
++	"time"
+ 
+ 	"github.com/AlexxIT/go2rtc/internal/api"
++	"github.com/AlexxIT/go2rtc/internal/app"
+ 	"github.com/AlexxIT/go2rtc/internal/streams"
+ 	"github.com/AlexxIT/go2rtc/pkg/core"
+ 	"github.com/AlexxIT/go2rtc/pkg/hls"
+@@ -111,6 +114,7 @@ func handleTCP(rawURL string) (core.Producer, error) {
+ }
+ 
+ func apiStream(w http.ResponseWriter, r *http.Request) {
++	t0 := time.Now()
+ 	dst := r.URL.Query().Get("dst")
+ 	stream := streams.Get(dst)
+ 	if stream == nil {
+@@ -124,6 +128,27 @@ func apiStream(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
++	// talkback patch: route the pushed audio to the stream's backchannel (two-way audio)
++	if r.URL.Query().Get("backchannel") == "1" {
++		wp := &waitProducer{Producer: client, done: make(chan struct{})}
++		app.Logger.Info().Msgf("[api] backchannel push dst=%s from=%s, header after %.0f ms", dst, r.RemoteAddr, time.Since(t0).Seconds()*1000)
++		defer func() {
++			app.Logger.Info().Msgf("[api] backchannel push end dst=%s after %.2f s", dst, time.Since(t0).Seconds())
++		}()
++		if err = stream.Play(wp); err != nil {
++			_ = client.Stop()
++			http.Error(w, err.Error(), http.StatusInternalServerError)
++			return
++		}
++		select {
++		case <-wp.done:
++		case <-r.Context().Done():
++			_ = client.Stop()
++			<-wp.done
++		}
++		return
++	}
++
+ 	stream.AddProducer(client)
+ 	defer stream.RemoveProducer(client)
+ 
+@@ -132,3 +157,15 @@ func apiStream(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ }
++
++type waitProducer struct {
++	core.Producer
++	done chan struct{}
++	once sync.Once
++}
++
++func (w *waitProducer) Start() error {
++	err := w.Producer.Start()
++	w.once.Do(func() { close(w.done) })
++	return err
++}
+diff --git a/internal/streams/streams.go b/internal/streams/streams.go
+index f3b8df0..d2a97d2 100644
+--- a/internal/streams/streams.go
++++ b/internal/streams/streams.go
+@@ -174,3 +174,21 @@ func GetAllSources() map[string][]string {
+ 	streamsMu.Unlock()
+ 	return sources
+ }
++
++// StopAll stops all running producers (talkback patch: graceful shutdown, so HomeKit
++// sessions are ended properly on SIGTERM).
++func StopAll() {
++	streamsMu.Lock()
++	list := make([]*Stream, 0, len(streams))
++	for _, s := range streams {
++		list = append(list, s)
++	}
++	streamsMu.Unlock()
++	for _, s := range list {
++		s.mu.Lock()
++		for _, p := range s.producers {
++			p.stop()
++		}
++		s.mu.Unlock()
++	}
++}
+diff --git a/main.go b/main.go
+index 7cc6d24..8f83f72 100644
+--- a/main.go
++++ b/main.go
+@@ -2,6 +2,7 @@ package main
+ 
+ import (
+ 	"slices"
++	"time"
+ 
+ 	"github.com/AlexxIT/go2rtc/internal/alsa"
+ 	"github.com/AlexxIT/go2rtc/internal/api"
+@@ -122,4 +123,15 @@ func main() {
+ 	}
+ 
+ 	shell.RunUntilSignal()
++
++	// talkback patch: end HomeKit sessions before exit (max 3 s)
++	done := make(chan struct{})
++	go func() {
++		streams.StopAll()
++		close(done)
++	}()
++	select {
++	case <-done:
++	case <-time.After(3 * time.Second):
++	}
+ }
+diff --git a/pkg/fdkeld/dec_test_helper.go b/pkg/fdkeld/dec_test_helper.go
+new file mode 100644
+index 0000000..2754336
+--- /dev/null
++++ b/pkg/fdkeld/dec_test_helper.go
+@@ -0,0 +1,39 @@
++//go:build eldtest
++
++package fdkeld
++
++/*
++#cgo LDFLAGS: -lfdk-aac -lm
++#include <fdk-aac/aacdecoder_lib.h>
++static HANDLE_AACDECODER dec_open(unsigned char *asc, unsigned int len) {
++	HANDLE_AACDECODER d = aacDecoder_Open(TT_MP4_RAW, 1);
++	UCHAR *c[1] = {asc}; UINT l[1] = {len};
++	if (aacDecoder_ConfigRaw(d, c, l) != AAC_DEC_OK) return NULL;
++	return d;
++}
++static int dec_frame(HANDLE_AACDECODER d, unsigned char *au, unsigned int len, short *out, int outSize) {
++	UCHAR *b[1] = {au}; UINT l[1] = {len}; UINT valid = len;
++	if (aacDecoder_Fill(d, b, l, &valid) != AAC_DEC_OK) return -1;
++	if (aacDecoder_DecodeFrame(d, out, outSize, 0) != AAC_DEC_OK) return -2;
++	CStreamInfo *i = aacDecoder_GetStreamInfo(d);
++	return i->frameSize * i->numChannels * 1000 + i->sampleRate/1000;
++}
++*/
++import "C"
++import "unsafe"
++
++func decodeRoundtrip(asc []byte, aus [][]byte) (res []int, pcm []int16) {
++	d := C.dec_open((*C.uchar)(unsafe.Pointer(&asc[0])), C.uint(len(asc)))
++	if d == nil {
++		return []int{-99}, nil
++	}
++	out := make([]int16, 4096)
++	for _, au := range aus {
++		r := int(C.dec_frame(d, (*C.uchar)(unsafe.Pointer(&au[0])), C.uint(len(au)), (*C.short)(unsafe.Pointer(&out[0])), C.int(len(out))))
++		res = append(res, r)
++		if r > 0 {
++			pcm = append(pcm, out[:r/1000]...)
++		}
++	}
++	return
++}
+diff --git a/pkg/fdkeld/eld.go b/pkg/fdkeld/eld.go
+new file mode 100644
+index 0000000..956beae
+--- /dev/null
++++ b/pkg/fdkeld/eld.go
+@@ -0,0 +1,89 @@
++// Package fdkeld: minimal AAC-ELD (AOT 39) encoder via libfdk-aac (cgo, static).
++// 16 kHz mono, 480-sample frames, raw AUs.
++package fdkeld
++
++/*
++#cgo LDFLAGS: -lfdk-aac -lm
++#include <fdk-aac/aacenc_lib.h>
++#include <string.h>
++
++static HANDLE_AACENCODER eld_open(int sampleRate, int bitrate, int *err, unsigned char *asc, int *ascLen) {
++	HANDLE_AACENCODER h = NULL;
++	if ((*err = aacEncOpen(&h, 0, 1)) != AACENC_OK) return NULL;
++	if ((*err = aacEncoder_SetParam(h, AACENC_AOT, AOT_ER_AAC_ELD)) != AACENC_OK) goto fail;
++	if ((*err = aacEncoder_SetParam(h, AACENC_SAMPLERATE, sampleRate)) != AACENC_OK) goto fail;
++	if ((*err = aacEncoder_SetParam(h, AACENC_CHANNELMODE, MODE_1)) != AACENC_OK) goto fail;
++	if ((*err = aacEncoder_SetParam(h, AACENC_GRANULE_LENGTH, 480)) != AACENC_OK) goto fail;
++	if ((*err = aacEncoder_SetParam(h, AACENC_BITRATE, bitrate)) != AACENC_OK) goto fail;
++	if ((*err = aacEncoder_SetParam(h, AACENC_TRANSMUX, TT_MP4_RAW)) != AACENC_OK) goto fail;
++	if ((*err = aacEncoder_SetParam(h, AACENC_SBR_MODE, 0)) != AACENC_OK) goto fail;
++	if ((*err = aacEncoder_SetParam(h, AACENC_AFTERBURNER, 1)) != AACENC_OK) goto fail;
++	if ((*err = aacEncEncode(h, NULL, NULL, NULL, NULL)) != AACENC_OK) goto fail;
++	AACENC_InfoStruct info; memset(&info, 0, sizeof(info));
++	if ((*err = aacEncInfo(h, &info)) != AACENC_OK) goto fail;
++	*ascLen = info.confSize > 64 ? 64 : info.confSize;
++	memcpy(asc, info.confBuf, *ascLen);
++	return h;
++fail:
++	aacEncClose(&h);
++	return NULL;
++}
++
++static int eld_encode(HANDLE_AACENCODER h, short *pcm, int samples, unsigned char *out, int outSize) {
++	AACENC_BufDesc inb, outb; AACENC_InArgs ia; AACENC_OutArgs oa;
++	memset(&inb, 0, sizeof(inb)); memset(&outb, 0, sizeof(outb)); memset(&ia, 0, sizeof(ia)); memset(&oa, 0, sizeof(oa));
++	void *inPtr = pcm; INT inId = IN_AUDIO_DATA, inSize = samples * 2, inEl = 2;
++	void *outPtr = out; INT outId = OUT_BITSTREAM_DATA, outSz = outSize, outEl = 1;
++	inb.numBufs = 1; inb.bufs = &inPtr; inb.bufferIdentifiers = &inId; inb.bufSizes = &inSize; inb.bufElSizes = &inEl;
++	outb.numBufs = 1; outb.bufs = &outPtr; outb.bufferIdentifiers = &outId; outb.bufSizes = &outSz; outb.bufElSizes = &outEl;
++	ia.numInSamples = samples;
++	if (aacEncEncode(h, &inb, &outb, &ia, &oa) != AACENC_OK) return -1;
++	return oa.numOutBytes;
++}
++
++static void eld_close(HANDLE_AACENCODER h) { aacEncClose(&h); }
++*/
++import "C"
++
++import (
++	"fmt"
++	"unsafe"
++)
++
++const FrameSamples = 480
++
++type Encoder struct {
++	h   C.HANDLE_AACENCODER
++	ASC []byte
++	out [2048]byte
++}
++
++func NewEncoder(sampleRate, bitrate int) (*Encoder, error) {
++	var cerr C.int
++	var asc [64]byte
++	var ascLen C.int
++	h := C.eld_open(C.int(sampleRate), C.int(bitrate), &cerr, (*C.uchar)(unsafe.Pointer(&asc[0])), &ascLen)
++	if h == nil {
++		return nil, fmt.Errorf("fdkeld: open failed: 0x%x", int(cerr))
++	}
++	return &Encoder{h: h, ASC: append([]byte(nil), asc[:ascLen]...)}, nil
++}
++
++// Encode exactly FrameSamples samples; returns one AU (may be empty during encoder delay).
++func (e *Encoder) Encode(pcm []int16) ([]byte, error) {
++	if len(pcm) != FrameSamples {
++		return nil, fmt.Errorf("fdkeld: need %d samples", FrameSamples)
++	}
++	n := C.eld_encode(e.h, (*C.short)(unsafe.Pointer(&pcm[0])), C.int(len(pcm)), (*C.uchar)(unsafe.Pointer(&e.out[0])), C.int(len(e.out)))
++	if n < 0 {
++		return nil, fmt.Errorf("fdkeld: encode failed")
++	}
++	return append([]byte(nil), e.out[:n]...), nil
++}
++
++func (e *Encoder) Close() {
++	if e.h != nil {
++		C.eld_close(e.h)
++		e.h = nil
++	}
++}
+diff --git a/pkg/fdkeld/eld_test.go b/pkg/fdkeld/eld_test.go
+new file mode 100644
+index 0000000..6a6d7da
+--- /dev/null
++++ b/pkg/fdkeld/eld_test.go
+@@ -0,0 +1,36 @@
++package fdkeld
++
++import (
++	"encoding/hex"
++	"math"
++	"testing"
++)
++
++func TestEncode(t *testing.T) {
++	e, err := NewEncoder(16000, 24000)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer e.Close()
++	t.Logf("ASC %s", hex.EncodeToString(e.ASC))
++	pcm := make([]int16, FrameSamples)
++	total, nonEmpty := 0, 0
++	for f := 0; f < 50; f++ {
++		for i := range pcm {
++			n := f*FrameSamples + i
++			pcm[i] = int16(8000 * math.Sin(2*math.Pi*1000*float64(n)/16000))
++		}
++		au, err := e.Encode(pcm)
++		if err != nil {
++			t.Fatal(err)
++		}
++		total += len(au)
++		if len(au) > 0 {
++			nonEmpty++
++		}
++	}
++	t.Logf("frames with output %d/50, avg AU %d bytes", nonEmpty, total/max(nonEmpty, 1))
++	if nonEmpty < 45 {
++		t.Fatal("too few AUs")
++	}
++}
+diff --git a/pkg/fdkeld/rt_test.go b/pkg/fdkeld/rt_test.go
+new file mode 100644
+index 0000000..bd0eeae
+--- /dev/null
++++ b/pkg/fdkeld/rt_test.go
+@@ -0,0 +1,18 @@
++//go:build eldtest
++
++package fdkeld
++
++import ("math";"testing")
++
++func TestRoundtrip(t *testing.T) {
++	e, _ := NewEncoder(16000, 24000); defer e.Close()
++	var aus [][]byte; pcm := make([]int16, FrameSamples)
++	for f := 0; f < 50; f++ { for i := range pcm { n := f*FrameSamples + i; pcm[i] = int16(8000 * math.Sin(2*math.Pi*1000*float64(n)/16000)) }
++		au, _ := e.Encode(pcm); if len(au) > 0 { aus = append(aus, au) } }
++	res, out := decodeRoundtrip(e.ASC, aus)
++	t.Logf("first results %v, decoded samples %d", res[:3], len(out))
++	// measure 1 kHz via zero crossings over last 8000 samples
++	z := 0; seg := out[len(out)-8000:]; var peak int16
++	for i := 1; i < len(seg); i++ { if (seg[i-1] < 0) != (seg[i] < 0) { z++ }; if seg[i] > peak { peak = seg[i] } }
++	t.Logf("zero crossings in 0.5s: %d (expect ~1000), peak %d", z, peak)
++}
+diff --git a/pkg/homekit/backchannel.go b/pkg/homekit/backchannel.go
+new file mode 100644
+index 0000000..c1a9f15
+--- /dev/null
++++ b/pkg/homekit/backchannel.go
+@@ -0,0 +1,206 @@
++package homekit
++
++// Talkback (two-way audio) prototype for HomeKit cameras/doorbells.
++// The controller (go2rtc) sends SRTP audio to the accessory's audio RTP port of the
++// already negotiated stream session, encrypted with the controller's own key
++// (audioSession.Local), PT 110, SSRC = controller audio SSRC. Codec AAC-ELD 16 kHz mono
++// (480-sample frames), RFC 3640 AU-header packetization (same as received audio).
++
++import (
++	"encoding/binary"
++	"sync"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/pkg/core"
++	"github.com/AlexxIT/go2rtc/pkg/fdkeld"
++	"github.com/AlexxIT/go2rtc/pkg/pcm"
++	"github.com/pion/rtp"
++	"github.com/rs/zerolog"
++)
++
++const backchannelPayloadType = 110
++
++var backchannelPCM = &core.Codec{Name: core.CodecPCM, ClockRate: 16000, Channels: 1}
++
++func backchannelMedia() *core.Media {
++	return &core.Media{
++		Kind:      core.KindAudio,
++		Direction: core.DirectionSendonly,
++		Codecs: []*core.Codec{
++			{Name: core.CodecPCM, ClockRate: 16000, Channels: 1},
++			{Name: core.CodecPCMA, ClockRate: 8000, Channels: 1},
++			{Name: core.CodecPCMU, ClockRate: 8000, Channels: 1},
++			{Name: core.CodecPCML, ClockRate: 16000, Channels: 1},
++		},
++	}
++}
++
++type talkback struct {
++	mu     sync.Mutex
++	enc    *fdkeld.Encoder
++	buf    []int16
++	seq    uint16
++	ts     uint32
++	sent   int
++	last   time.Time
++	sender *core.Sender
++
++	// latency control / stats per talk session (latency patch)
++	added     time.Time     // AddTrack time
++	start     time.Time     // first PCM arrival
++	queued    int           // samples accepted this session
++	dropped   int           // samples dropped (backlog above maxAhead)
++	maxAhead  time.Duration // max accepted audio ahead of wall clock
++	reanchors int
++	total     int       // samples accepted (all anchors)
++	first     time.Time // first audio of this session
++	lastLog   time.Time
++}
++
++// maxAhead: never queue more than this much audio ahead of real time. A burst (e.g. data
++// buffered upstream while the session was starting) is dropped instead of being played
++// late, which would add permanent latency at the accessory's playout buffer.
++const talkMaxAhead = 120 * time.Millisecond
++
++func (tb *talkback) stats(reason string) {
++	if tb.start.IsZero() {
++		Log.Info().Msgf("[homekit] talkback %s: no audio received (%.0f ms since start)", reason, time.Since(tb.added).Seconds()*1000)
++		return
++	}
++	Log.Info().Msgf("[homekit] talkback %s: first audio %.0f ms after start, accepted %.2f s audio in %.2f s wall, dropped %.0f ms, max ahead %.0f ms, re-anchors %d, sent %d",
++		reason, tb.first.Sub(tb.added).Seconds()*1000, float64(tb.total)/16000, time.Since(tb.first).Seconds(),
++		float64(tb.dropped)/16, tb.maxAhead.Seconds()*1000, tb.reanchors, tb.sent)
++}
++
++// AddTrack attaches a talkback source (PCM/PCMA/PCMU) to the running HomeKit session.
++// A new talkback source replaces the previous one; encoder, RTP sequence and timestamp
++// continue across talk sessions (timestamp advanced by the wall-clock gap).
++func (c *Client) AddTrack(media *core.Media, codec *core.Codec, track *core.Receiver) error {
++	if c.talk == nil {
++		enc, err := fdkeld.NewEncoder(16000, 24000)
++		if err != nil {
++			return err
++		}
++		c.talk = &talkback{enc: enc, seq: uint16(core.RandString(2, 0)[0]) << 8}
++	}
++	tb := c.talk
++
++	tb.mu.Lock()
++	if old := tb.sender; old != nil {
++		old.Close()
++		for i, s := range c.Senders {
++			if s == old {
++				c.Senders = append(c.Senders[:i], c.Senders[i+1:]...)
++				break
++			}
++		}
++	}
++	if tb.sender != nil {
++		tb.stats("replaced")
++	}
++	tb.buf = tb.buf[:0]
++	tb.added, tb.start, tb.queued, tb.dropped, tb.maxAhead, tb.lastLog, tb.reanchors = time.Now(), time.Time{}, 0, 0, 0, time.Now(), 0
++	tb.total, tb.first = 0, time.Time{}
++	if !tb.last.IsZero() {
++		gap := uint32(time.Since(tb.last).Seconds() * 16000)
++		tb.ts += gap - gap%fdkeld.FrameSamples
++	}
++	tb.mu.Unlock()
++
++	transcode := pcm.Transcode(backchannelPCM, track.Codec)
++
++	sender := core.NewSender(media, track.Codec)
++	sender.Handler = func(packet *rtp.Packet) {
++		raw := transcode(packet.Payload) // L16 big-endian 16 kHz mono
++		tb.mu.Lock()
++		defer tb.mu.Unlock()
++		now := time.Now()
++		if tb.start.IsZero() {
++			tb.start, tb.first = now, now
++			Log.Info().Msgf("[homekit] talkback: first audio %.0f ms after start", now.Sub(tb.added).Seconds()*1000)
++		}
++		n := len(raw) / 2
++		// re-anchor after an input gap (e.g. DTX/silence or upstream stall): keep the
++		// reference "fresh" so a later burst is still detected, and advance the RTP clock
++		if behind := now.Sub(tb.start) - time.Duration(tb.queued)*time.Second/16000; behind > 3*talkMaxAhead {
++			gap := uint32(behind.Seconds() * 16000)
++			tb.ts += gap - gap%fdkeld.FrameSamples
++			tb.start, tb.queued, tb.reanchors = now, 0, tb.reanchors+1
++			if behind > 500*time.Millisecond {
++				Log.Info().Msgf("[homekit] talkback: audio resumed after %.0f ms gap", behind.Seconds()*1000)
++			}
++		}
++		if now.Sub(tb.lastLog) > 5*time.Second {
++			tb.lastLog = now
++			tb.stats("running")
++		}
++		ahead := time.Duration(tb.queued+n)*time.Second/16000 - now.Sub(tb.start)
++		if ahead > talkMaxAhead {
++			tb.dropped += n
++			return
++		}
++		tb.queued += n
++		tb.total += n
++		if ahead > tb.maxAhead {
++			tb.maxAhead = ahead
++		}
++		for i := 0; i+1 < len(raw); i += 2 {
++			tb.buf = append(tb.buf, int16(binary.BigEndian.Uint16(raw[i:])))
++		}
++		for len(tb.buf) >= fdkeld.FrameSamples {
++			au, err := tb.enc.Encode(tb.buf[:fdkeld.FrameSamples])
++			tb.buf = tb.buf[fdkeld.FrameSamples:]
++			if err != nil || len(au) == 0 {
++				continue
++			}
++			c.writeTalkback(tb, au)
++		}
++	}
++	sender.HandleRTP(track)
++
++	tb.mu.Lock()
++	tb.sender = sender
++	tb.mu.Unlock()
++	c.Senders = append(c.Senders, sender)
++	return nil
++}
++
++// TalkbackStatus for diagnostics: packets sent, session ready, and whether the
++// accessory echoed our SRTP key (no secrets returned).
++func (c *Client) TalkbackStatus() (sent int, ready bool, sameKey bool) {
++	if c.talk != nil {
++		c.talk.mu.Lock()
++		sent = c.talk.sent
++		c.talk.mu.Unlock()
++	}
++	if s := c.audioSession; s != nil && s.Remote != nil {
++		ready = true
++		sameKey = string(s.Local.MasterKey) == string(s.Remote.MasterKey)
++	}
++	return
++}
++
++func (c *Client) writeTalkback(tb *talkback, au []byte) {
++	s := c.audioSession
++	if s == nil || s.Remote == nil {
++		return
++	}
++	payload := make([]byte, 4+len(au))
++	payload[1] = 16 // AU-headers-length in bits (one 16-bit header: 13 size + 3 index)
++	binary.BigEndian.PutUint16(payload[2:], uint16(len(au))<<3)
++	copy(payload[4:], au)
++	pkt := &rtp.Packet{
++		Header:  rtp.Header{Marker: true, SequenceNumber: tb.seq, Timestamp: tb.ts},
++		Payload: payload,
++	}
++	tb.seq++
++	tb.ts += fdkeld.FrameSamples
++	tb.last = time.Now()
++	if n, err := s.WriteRTP(pkt); err == nil {
++		c.Send += n
++		tb.sent++
++	}
++}
++
++// Log is set by internal/homekit (talkback patch diagnostics).
++var Log = zerolog.Nop()
+diff --git a/pkg/homekit/helpers.go b/pkg/homekit/helpers.go
+index 625e3ab..93d0c5a 100644
+--- a/pkg/homekit/helpers.go
++++ b/pkg/homekit/helpers.go
+@@ -140,8 +140,25 @@ func trackToAudio(track *core.Receiver, audio0 *camera.AudioCodecConfiguration)
+ 			{
+ 				Channels:   channels,
+ 				SampleRate: []byte{sampleRate},
+-				RTPTime:    []uint8{20},
++				RTPTime:    []uint8{audioRTPTime(codecType, sampleRate)},
+ 			},
+ 		},
+ 	}
+ }
++
++// audioRTPTime returns the HAP packet time (ms) matching one codec frame
++// (talkback patch: AAC-ELD frames are 480 samples, so 16 kHz = 30 ms, 24 kHz = 20 ms, 8 kHz = 60 ms;
++// a wrong value made some accessories (Aqara E1) buffer the backchannel audio).
++func audioRTPTime(codecType, sampleRate byte) uint8 {
++	if codecType == camera.AudioCodecTypeAACELD {
++		switch sampleRate {
++		case camera.AudioCodecSampleRate8Khz:
++			return camera.RTPTimeAACELD8
++		case camera.AudioCodecSampleRate16Khz:
++			return camera.RTPTimeAACELD16
++		case camera.AudioCodecSampleRate24Khz:
++			return camera.RTPTimeAACELD24
++		}
++	}
++	return 20
++}
+diff --git a/pkg/homekit/producer.go b/pkg/homekit/producer.go
+index 81352a1..e47d0d0 100644
+--- a/pkg/homekit/producer.go
++++ b/pkg/homekit/producer.go
+@@ -29,6 +29,8 @@ type Client struct {
+ 
+ 	stream *camera.Stream
+ 
++	talk *talkback // two-way audio prototype
++
+ 	MaxWidth  int `json:"-"`
+ 	MaxHeight int `json:"-"`
+ 	Bitrate   int `json:"-"` // in bits/s
+@@ -102,17 +104,18 @@ func (c *Client) GetMedias() []*core.Media {
+ 				},
+ 			},
+ 		},
++		backchannelMedia(),
+ 	}
+ 
+ 	return c.Medias
+ }
+ 
+ func (c *Client) Start() error {
+-	if c.Receivers == nil {
++	if c.Receivers == nil && len(c.Senders) == 0 {
+ 		return errors.New("producer without tracks")
+ 	}
+ 
+-	if c.Receivers[0].Codec.Name == core.CodecJPEG {
++	if c.Receivers != nil && c.Receivers[0].Codec.Name == core.CodecJPEG {
+ 		return c.startMJPEG()
+ 	}
+ 
+@@ -122,6 +125,17 @@ func (c *Client) Start() error {
+ 	audioTrack := c.trackByKind(core.KindAudio)
+ 	audioCodec := trackToAudio(audioTrack, &c.audioConfig.Codecs[0])
+ 
++	if videoTrack == nil && len(c.videoConfig.Codecs[0].VideoAttrs) > 0 {
++		// backchannel-only / audio-only: request the smallest supported resolution
++		attrs := c.videoConfig.Codecs[0].VideoAttrs[0]
++		for _, a := range c.videoConfig.Codecs[0].VideoAttrs {
++			if a.Width*a.Height < attrs.Width*attrs.Height {
++				attrs = a
++			}
++		}
++		videoCodec.VideoAttrs = []camera.VideoCodecAttributes{attrs}
++	}
++
+ 	c.videoSession = &srtp.Session{Local: c.srtpEndpoint()}
+ 	c.audioSession = &srtp.Session{Local: c.srtpEndpoint()}
+ 
+@@ -131,14 +145,30 @@ func (c *Client) Start() error {
+ 		return err
+ 	}
+ 
++	deadline := time.NewTimer(homekitDeadline)
++	c.audioSession.PayloadType = backchannelPayloadType
++	c.audioSession.RTCPInterval = 5 * time.Second
++
+ 	c.srtp.AddSession(c.videoSession)
+ 	c.srtp.AddSession(c.audioSession)
+ 
+-	deadline := time.NewTimer(core.ConnDeadline)
++	if videoTrack == nil && audioTrack == nil {
++		// backchannel only: keep the session open while senders are active
++		c.videoSession.OnReadRTP = func(packet *rtp.Packet) { deadline.Reset(homekitDeadline); c.Recv += len(packet.Payload) }
++	}
+ 
+-	if videoTrack != nil {
++	if videoTrack == nil && audioTrack == nil {
++		// handled above (backchannel only)
++	} else if videoTrack != nil {
++		var lastVideo time.Time
+ 		c.videoSession.OnReadRTP = func(packet *rtp.Packet) {
+-			deadline.Reset(core.ConnDeadline)
++			deadline.Reset(homekitDeadline)
++			if now := time.Now(); !lastVideo.IsZero() && now.Sub(lastVideo) > 1500*time.Millisecond {
++				Log.Info().Msgf("[homekit] video resumed after %.1f s gap (%s)", now.Sub(lastVideo).Seconds(), c.hap.DeviceAddress)
++				lastVideo = now
++			} else {
++				lastVideo = now
++			}
+ 			videoTrack.WriteRTP(packet)
+ 			c.Recv += len(packet.Payload)
+ 		}
+@@ -149,9 +179,9 @@ func (c *Client) Start() error {
+ 				c.Recv += len(packet.Payload)
+ 			}
+ 		}
+-	} else {
++	} else if audioTrack != nil {
+ 		c.audioSession.OnReadRTP = func(packet *rtp.Packet) {
+-			deadline.Reset(core.ConnDeadline)
++			deadline.Reset(homekitDeadline)
+ 			audioTrack.WriteRTP(packet)
+ 			c.Recv += len(packet.Payload)
+ 		}
+@@ -161,12 +191,34 @@ func (c *Client) Start() error {
+ 		c.audioSession.OnReadRTP = timekeeper(c.audioSession.OnReadRTP)
+ 	}
+ 
++	started := time.Now()
++	Log.Info().Msgf("[homekit] session started (%s)", c.hap.DeviceAddress)
+ 	<-deadline.C
++	Log.Info().Msgf("[homekit] session ended: no RTP for %s (after %.0f s, %s)", homekitDeadline, time.Since(started).Seconds(), c.hap.DeviceAddress)
+ 
+ 	return nil
+ }
+ 
++// homekitDeadline: how long the HomeKit session may go without RTP before it is torn down
++// (talkback patch: upstream 5 s; the Aqara G4 pauses video for several seconds when the bell
++// is pressed, which tore down the session, froze downstream video and ended the talk push).
++const homekitDeadline = 10 * time.Second
++
+ func (c *Client) Stop() error {
++	// talkback patch: end the HomeKit stream session so the accessory frees its stream slot
++	// (upstream only closes the HAP connection; the G4 then keeps the slot busy for ~1-2 min).
++	if st := c.stream; st != nil {
++		c.stream = nil
++		done := make(chan struct{})
++		go func() {
++			_ = st.Close()
++			close(done)
++		}()
++		select {
++		case <-done:
++		case <-time.After(2 * time.Second):
++		}
++	}
+ 	if c.videoSession != nil && c.videoSession.Remote != nil {
+ 		c.srtp.DelSession(c.videoSession)
+ 	}
