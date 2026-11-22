@@ -1,0 +1,18 @@
+# Never commit real configs or credentials
+*.local.yaml
+*.local.yml
+go2rtc.yaml
+*.env
+.env*
+*credentials*
+*.secret
+*setup-code*
+*homekit-code*
+*.pcap
+*.pcapng
+diagnostics*.json
+config_entry*.json
+node_modules/
+go2rtc-talkback/build/
+go2rtc-talkback/out/
+.DS_Store
