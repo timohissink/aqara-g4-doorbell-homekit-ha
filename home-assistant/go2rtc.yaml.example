@@ -1,0 +1,35 @@
+# Home Assistant go2rtc add-on: /config/go2rtc.yaml  (G4 part)
+#
+# doorbell_src : raw G4 stream from go2rtc-talkback (640x360, keyframe every ~5 s)
+#                -> live view + snapshots (Scrypted Stream 1, HA Generic Camera)
+# doorbell     : transcode with a keyframe EXACTLY every 4 s
+#                -> HomeKit Secure Video recording (Scrypted Stream 2)
+
+api:
+  listen: ":1984"
+  username: <API_ADMIN_USER>
+  password: <API_ADMIN_PASSWORD>
+
+rtsp:
+  listen: ":8554"
+  username: <RTSP_USER>
+  password: <RTSP_PASSWORD>
+  default_query: video
+
+ffmpeg:
+  # HKSV recording: IDR every 4 s (HomeKit wants ~4 s fragments). -g 80 = 4 s at 20 fps,
+  # force_key_frames makes it time-based. -threads 1 = one slice per frame, so Scrypted
+  # detects the keyframe interval correctly.
+  h264hksv: "-c:v libx264 -g 80 -keyint_min 80 -sc_threshold 0 -force_key_frames expr:gte(t,n_forced*4) -bf 0 -profile:v main -level:v 4.0 -preset:v superfast -tune:v zerolatency -threads:v 1 -pix_fmt:v yuv420p -b:v 1000k -maxrate 1500k -bufsize 3000k"
+
+streams:
+  doorbell_src:
+    - rtsp://<TALKBACK_RTSP_USER>:<TALKBACK_RTSP_PASSWORD>@<TALKBACK_HOST>:18554/g4
+  doorbell:
+    - ffmpeg:doorbell_src#video=h264hksv
+    - rtsp://127.0.0.1:8554/doorbell_src?audio
+
+# Without two-way audio you can skip go2rtc-talkback and use HA's pairing directly
+# (not what we run; video/ring/motion work the same way, but there is no talk):
+#  doorbell_src:
+#    - hass:<G4_CONFIG_ENTRY_TITLE>#maxwidth=640#maxheight=360#bitrate=500K
