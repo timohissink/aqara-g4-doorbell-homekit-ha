@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-12 - HKSV audio fix
+
+- HKSV recordings had audio out of sync with high-pitched, ~1.5x sped-up
+  voices: the G4 sends AAC-ELD 16 kHz, go2rtc's HomeKit source labels it
+  24 kHz, and ELD frames are 480 samples while mp4/HKSV timing assumes 1024.
+- `doorbell` (HKSV stream): audio passthrough replaced by
+  `ffmpeg:doorbell_src#audio=aac/16000` (AAC-LC 16 kHz). Updated in
+  `home-assistant/go2rtc.yaml.example` and the README.
+- New troubleshooting section "Recorded audio sounds sped up / high-pitched".
+
 ## 2026-11-22 - first public version
 
 - Aqara G4 -> go2rtc-talkback (single HomeKit session) -> Home Assistant go2rtc

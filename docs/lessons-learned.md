@@ -29,6 +29,11 @@ Short notes from getting this stable. Times are what we measured on our setup.
   (`-force_key_frames expr:gte(t,n_forced*4)`) -> 5 clean fragments per 20 s.
 - Recording from a transcode that is **not** prebuffered starts ~8 s late
   (empty start of ring clips). Prebuffer the recording stream too.
+- Audio: the G4 sends AAC-ELD 16 kHz, but go2rtc's HomeKit source signals
+  24 kHz, and ELD frames are 480 samples instead of the 1024 the mp4/HKSV
+  timing assumes. Passed through unchanged, HKSV clips sound ~1.5x too fast
+  and high-pitched. Transcode the recording stream's audio to AAC-LC 16 kHz
+  (`ffmpeg:doorbell_src#audio=aac/16000`).
 
 ## Ring and motion
 

@@ -20,6 +20,7 @@ practice. Nothing here is affiliated with Aqara or Apple.
 | Ring notification in Apple Home (doorbell press) | **verified** |
 | Motion -> Apple Home (motion notifications / HKSV trigger) | **verified** |
 | Two-way talk from the Home app (you are heard on the G4) | **verified** |
+| HKSV clips with audio in sync at normal speed (AAC-LC 16 kHz) | **verified** on the stream level (2026-12-12): ~10 s capture, video 9.85 s / audio 9.79 s, AAC-LC 16 kHz |
 | HKSV clips without black flicker (4 s keyframes) | **verified** on the stream/fragment level (5 clean ~4 s fragments per 20 s clip); everyday use since 2026-11-21 |
 | Fast Apple Home live start (continuous prebuffer) | **verified**, running since 2026-11-21; long-term stability not yet proven |
 | Home Assistant 16:9 live camera + Preload stream (local and remote/HLS) | **verified** |
@@ -153,8 +154,12 @@ streams:
     - rtsp://<TALKBACK_RTSP_USER>:<TALKBACK_RTSP_PASSWORD>@<TALKBACK_HOST>:18554/g4
   doorbell:
     - ffmpeg:doorbell_src#video=h264hksv
-    - rtsp://127.0.0.1:8554/doorbell_src?audio
+    - ffmpeg:doorbell_src#audio=aac/16000
 ```
+
+The audio is re-encoded to AAC-LC 16 kHz on purpose. Passing the G4's AAC-ELD
+audio through unchanged makes the sound in HKSV recordings play too fast and
+too high (see [Recorded audio sounds sped up / high-pitched](#recorded-audio-sounds-sped-up--high-pitched)).
 
 Restart the add-on and check: `doorbell_src` = 640x360, `doorbell` = keyframe
 exactly every 4 s (`ffprobe -show_frames … | grep key_frame=1`).
@@ -211,6 +216,34 @@ Full walkthrough: [`docs/scrypted-setup.md`](docs/scrypted-setup.md). In short:
 | **Privacy Mode** / no picture in the Home app, `no RTP for 10s` in go2rtc-talkback | The G4 stopped sending video over HAP (we saw it after heavy 2.4 GHz interference), sometimes it hangs | Power-cycle the G4. Fix Wi-Fi (fixed, quiet channel). If it keeps hanging, temporarily turn the Scrypted prebuffer off (on-demand only) so the G4 is not reconnected every ~12 s |
 | No picture after the G4 rebooted | New HAP port; go2rtc-talkback gets no mDNS | Allow mDNS (udp 5353) to the talkback host |
 | go2rtc-talkback `active` after boot but ports closed | Bind race when `listen` uses a specific IP | Restart the service, or listen on all interfaces (as in the template) |
+
+### Recorded audio sounds sped up / high-pitched
+
+**Symptom.** In HomeKit Secure Video recordings of the doorbell the audio is
+out of sync with the picture, and voices sound high-pitched, as if everything
+is played back about **1.5x too fast**.
+
+**Cause.** Over HomeKit the G4 (and the Aqara E1) send **AAC-ELD at 16 kHz**,
+but go2rtc's HomeKit source writes the AudioSpecificConfig as **24 kHz**
+(hardcoded). On top of that, AAC-ELD frames are **480 samples** (30 ms), while
+the timing in the mp4/HKSV recording assumes **1024-sample** frames. When the
+HKSV stream passes that audio through unchanged
+(`- rtsp://127.0.0.1:8554/doorbell_src?audio`), the recording gets audio that
+runs too fast.
+
+**Fix.** In the HKSV-facing stream (`doorbell`), replace the audio passthrough
+with an ffmpeg transcode to **AAC-LC at 16 kHz**:
+
+```yaml
+  doorbell:
+    - ffmpeg:doorbell_src#video=h264hksv
+    - ffmpeg:doorbell_src#audio=aac/16000
+```
+
+Restart the go2rtc add-on. **Verified** on our setup (2026-12-12): a ~10 s
+capture of `doorbell` had video 9.85 s and audio 9.79 s, AAC-LC 16 kHz, in
+sync, and Scrypted's prebuffer still detects h264/aac. Only clips recorded
+**after** the change are fixed; older clips stay as they were.
 
 More background: [`docs/lessons-learned.md`](docs/lessons-learned.md).
 

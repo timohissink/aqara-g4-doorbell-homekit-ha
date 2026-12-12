@@ -27,7 +27,12 @@ streams:
     - rtsp://<TALKBACK_RTSP_USER>:<TALKBACK_RTSP_PASSWORD>@<TALKBACK_HOST>:18554/g4
   doorbell:
     - ffmpeg:doorbell_src#video=h264hksv
-    - rtsp://127.0.0.1:8554/doorbell_src?audio
+    # Audio is TRANSCODED to AAC-LC 16 kHz, not passed through: the G4 sends
+    # AAC-ELD 16 kHz, but go2rtc's HomeKit source labels it 24 kHz and ELD frames
+    # are 480 samples, so a passthrough (rtsp://127.0.0.1:8554/doorbell_src?audio)
+    # gives HKSV clips with sped-up, high-pitched sound. See README troubleshooting
+    # "Recorded audio sounds sped up / high-pitched".
+    - ffmpeg:doorbell_src#audio=aac/16000
 
 # Without two-way audio you can skip go2rtc-talkback and use HA's pairing directly
 # (not what we run; video/ring/motion work the same way, but there is no talk):
