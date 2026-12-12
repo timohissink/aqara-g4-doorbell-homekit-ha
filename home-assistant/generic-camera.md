@@ -31,3 +31,15 @@ Measured (our setup): snapshot 640x360, WebRTC live view shown as 16:9, local
 first frame ~9 s (the raw G4 stream has a keyframe only every ~5 s; we did not
 add a short-GOP live transcode for the G4), remote HLS playlist ready in
 ~0.5 s and first segment in ~1.1 s with Preload stream.
+
+## Snapshots slow or failing with HTTP 500
+
+go2rtc `frame.jpeg` has to wait for a keyframe before it can make a JPEG, and
+Home Assistant aborts a snapshot fetch after **10 s** (HTTP 500). The raw G4
+stream (`doorbell_src`) has a keyframe only every ~5 s, so snapshots take a few
+seconds but normally stay within that limit. If your snapshots are slow or fail
+with HTTP 500 and you have a **short-GOP stream** for the doorbell (keyframe
+about every 0.5 s), point the **Still image URL** at that stream instead, e.g.
+`frame.jpeg?src=<short-gop-stream>`. We did not add one for the G4: the HKSV
+recording stream (`doorbell`, keyframe every 4 s) gave only slightly and
+inconsistently faster snapshots, so our Generic Camera stays on `doorbell_src`.

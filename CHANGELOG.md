@@ -1,6 +1,15 @@
 # Changelog
 
-## 2026-12-12 - HKSV audio fix
+## 2026-12-12
+
+### HA snapshot note
+
+- `home-assistant/generic-camera.md`: short note "Snapshots slow or failing
+  with HTTP 500": go2rtc `frame.jpeg` waits for a keyframe and HA aborts the
+  snapshot fetch after 10 s. Use a short-GOP stream for the still if one is
+  available. The G4 Generic Camera itself is unchanged (`doorbell_src`).
+
+### HKSV audio fix
 
 - HKSV recordings had audio out of sync with high-pitched, ~1.5x sped-up
   voices: the G4 sends AAC-ELD 16 kHz, go2rtc's HomeKit source labels it
